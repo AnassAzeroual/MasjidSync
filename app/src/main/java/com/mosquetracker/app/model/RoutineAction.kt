@@ -25,7 +25,8 @@ enum class RoutineAction(
 
     SILENT_RINGER(
         label = "Silent ringer",
-        description = "Nothing rings and nothing buzzes — the phone goes completely quiet",
+        description = "Nothing rings and nothing buzzes. Android needs Do Not Disturb access " +
+            "for silent mode; without it the phone vibrates instead",
         phase = ActionPhase.ON_ARRIVAL,
         group = ActionGroup.SOUND,
         requirement = ActionRequirement.DND_ACCESS,
@@ -33,10 +34,12 @@ enum class RoutineAction(
     ),
     VIBRATE_RINGER(
         label = "Vibrate instead",
-        description = "Calls and alerts buzz instead of ringing. If \"Silent ringer\" is on too, silent wins",
+        description = "Calls and alerts buzz instead of ringing. If \"Silent ringer\" is on too, " +
+            "silent wins",
         phase = ActionPhase.ON_ARRIVAL,
         group = ActionGroup.SOUND,
-        requirement = ActionRequirement.DND_ACCESS,
+        // Normal ↔ vibrate is allowed without the special grant; only silent needs it.
+        requirement = ActionRequirement.NONE,
         defaultEnabled = false,
     ),
     MUTE_MEDIA(
@@ -182,6 +185,14 @@ enum class RoutineAction(
 
         /** Which on-arrival actions fight over the ring mode. Silent wins. */
         val RINGER_ACTIONS: Set<RoutineAction> = setOf(SILENT_RINGER, VIBRATE_RINGER)
+
+        /**
+         * Stream actions the ring mode already silences on its own. STREAM_NOTIFICATION and
+         * STREAM_SYSTEM are ringer-mode-affected streams on the emulator (0x1a6) and the S25
+         * (0x126), so writing them separately makes AudioService re-derive the ring mode and can
+         * undo a silent ringer. The engine skips them while a ring-mode action is armed.
+         */
+        val RINGER_COVERED_ACTIONS: Set<RoutineAction> = setOf(MUTE_NOTIFICATION, MUTE_SYSTEM)
 
         /** [RINGER_ACTIONS] by name, for reading a stored snapshot's action list. */
         val RINGER_ACTION_NAMES: Set<String> = RINGER_ACTIONS.mapTo(mutableSetOf()) { it.name }

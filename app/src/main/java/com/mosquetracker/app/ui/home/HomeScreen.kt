@@ -1,6 +1,7 @@
 package com.mosquetracker.app.ui.home
 
 import android.graphics.Point
+import android.text.format.DateUtils
 import android.view.MotionEvent
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -80,6 +81,7 @@ import com.mosquetracker.app.ui.common.openNotificationPolicySettings
 import com.mosquetracker.app.ui.common.rememberPermissionStatus
 import com.mosquetracker.app.ui.theme.DangerRed
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
 import org.osmdroid.events.MapEventsReceiver
 import org.osmdroid.events.MapListener
@@ -173,6 +175,7 @@ fun HomeScreen(
     val mapLayer by viewModel.mapLayer.collectAsStateWithLifecycle()
     val monitoringEnabled by viewModel.monitoringEnabled.collectAsStateWithLifecycle()
     val openVisitIds by viewModel.openVisitIds.collectAsStateWithLifecycle()
+    val routinePaused by viewModel.routinePaused.collectAsStateWithLifecycle()
     val dndMissing by viewModel.dndMissing.collectAsStateWithLifecycle()
 
     val permissions = rememberPermissionStatus(onResult = viewModel::onPermissionsChanged)
@@ -718,7 +721,11 @@ fun HomeScreen(
                             modifier = statusModifier,
                         )
                     } else if (!picking) {
-                        ZonePill(presence = presence, modifier = statusModifier)
+                        ZonePill(
+                            presence = presence,
+                            countdown = viewModel.exitCountdownMillis,
+                            modifier = statusModifier,
+                        )
                     }
 
                     Column(
@@ -750,6 +757,14 @@ fun HomeScreen(
                                         "is switched off, so the routine will not run.",
                                     actionText = "Turn on",
                                     onAction = viewModel::enableMonitoring,
+                                )
+
+                                routinePaused -> AlertBanner(
+                                    title = "Arrival routine is paused",
+                                    message = "You are inside a saved mosque, but the arrival routine " +
+                                        "is paused, so your phone was not silenced.",
+                                    actionText = "Resume",
+                                    onAction = viewModel::resumeRoutine,
                                 )
 
                                 dndMissing -> AlertBanner(
@@ -836,10 +851,19 @@ fun HomeScreen(
 
 /**
  * Floating status pill over the map. Red whenever the reading is inside a circle — the same answer
- * the map paints — with a suffix whenever the app has not (or not yet) acted on it.
+ * the map paints — with a suffix whenever the app has not (or not yet) acted on it. While a
+ * departure is being confirmed, the pill counts the dwell down instead of just saying
+ * "confirming…", so the wait the watch is imposing is visible.
  */
 @Composable
-private fun ZonePill(presence: ZonePresence, modifier: Modifier = Modifier) {
+private fun ZonePill(
+    presence: ZonePresence,
+    countdown: StateFlow<Long?>,
+    modifier: Modifier = Modifier,
+) {
+    // Collected here rather than in HomeScreen: the countdown ticks once a second and must not
+    // recompose the map and every panel around it.
+    val countdownMillis by countdown.collectAsStateWithLifecycle()
     val (container, content) = when (presence) {
         ZonePresence.INSIDE,
         ZonePresence.CONFIRMING,
@@ -856,8 +880,16 @@ private fun ZonePill(presence: ZonePresence, modifier: Modifier = Modifier) {
         ZonePresence.OUTSIDE ->
             MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
     }
+    // A live region that re-reads a ticking countdown would make a screen reader announce the pill
+    // without pause, so the counting state stays quiet; the states before and after are announced.
+    val pillModifier =
+        if (countdownMillis == null) {
+            modifier.semantics { liveRegion = LiveRegionMode.Polite }
+        } else {
+            modifier
+        }
     Surface(
-        modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        modifier = pillModifier,
         shape = RoundedCornerShape(24.dp),
         color = container,
         contentColor = content,
@@ -871,7 +903,9 @@ private fun ZonePill(presence: ZonePresence, modifier: Modifier = Modifier) {
                 ZonePresence.CONFIRMING -> "Inside zone · confirming…"
                 ZonePresence.WEAK_FIX -> "Inside zone · GPS too weak to confirm"
                 ZonePresence.DETECTION_OFF -> "Inside zone · detection off"
-                ZonePresence.LEAVING -> "Leaving zone · confirming…"
+                ZonePresence.LEAVING -> countdownMillis?.let {
+                    "Leaving zone · confirming… ${formatCountdown(it)}"
+                } ?: "Leaving zone · confirming…"
             },
             style = MaterialTheme.typography.titleSmall,
             textAlign = TextAlign.Center,
@@ -879,6 +913,10 @@ private fun ZonePill(presence: ZonePresence, modifier: Modifier = Modifier) {
         )
     }
 }
+
+/** mm:ss still to go, rounded up so the pill reads 0:00 only once the dwell has truly elapsed. */
+private fun formatCountdown(remainingMillis: Long): String =
+    DateUtils.formatElapsedTime((remainingMillis + 999L) / 1_000L)
 
 /**
  * Read-out shown while a mosque pin is under the finger: the zone is following the drag, this says

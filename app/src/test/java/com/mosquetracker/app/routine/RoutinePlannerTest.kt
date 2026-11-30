@@ -160,20 +160,46 @@ class RoutinePlannerTest {
     }
 
     @Test
-    fun ringTargetFallsBackToVibrateWithoutDndAccess() {
+    fun ringTargetAttemptsSilentEvenWithoutDndAccess() {
+        // The access flag can lag or be wrong; silent is always written first and only falls back
+        // when the platform refuses it (see ringFallbackTurnsARefusedSilentIntoVibrate).
         assertEquals(
-            AudioManager.RINGER_MODE_VIBRATE,
+            AudioManager.RINGER_MODE_SILENT,
             RoutineEngine.ringTarget(setOf(SILENT_RINGER), false, AudioManager.RINGER_MODE_NORMAL),
         )
     }
 
     @Test
-    fun ringTargetLeavesAnAlreadySilentPhoneAloneWithoutDndAccess() {
-        assertNull(RoutineEngine.ringTarget(setOf(SILENT_RINGER), false, AudioManager.RINGER_MODE_SILENT))
+    fun ringTargetVibratesFromNormalWithoutDndAccess() {
+        assertEquals(
+            AudioManager.RINGER_MODE_VIBRATE,
+            RoutineEngine.ringTarget(setOf(VIBRATE_RINGER), false, AudioManager.RINGER_MODE_NORMAL),
+        )
+    }
+
+    @Test
+    fun ringTargetLeavesAnAlreadySilentPhoneAloneForVibrateWithoutDndAccess() {
+        assertNull(
+            RoutineEngine.ringTarget(
+                setOf(VIBRATE_RINGER),
+                false,
+                AudioManager.RINGER_MODE_SILENT,
+            ),
+        )
     }
 
     @Test
     fun ringTargetIsNullWithoutARingerAction() {
         assertNull(RoutineEngine.ringTarget(setOf(MUTE_MEDIA), true, AudioManager.RINGER_MODE_NORMAL))
+    }
+
+    @Test
+    fun ringFallbackTurnsARefusedSilentIntoVibrate() {
+        assertEquals(
+            AudioManager.RINGER_MODE_VIBRATE,
+            RoutineEngine.ringFallback(AudioManager.RINGER_MODE_SILENT),
+        )
+        assertNull(RoutineEngine.ringFallback(AudioManager.RINGER_MODE_VIBRATE))
+        assertNull(RoutineEngine.ringFallback(AudioManager.RINGER_MODE_NORMAL))
     }
 }

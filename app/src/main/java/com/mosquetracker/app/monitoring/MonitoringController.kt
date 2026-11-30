@@ -80,6 +80,12 @@ class MonitoringController @Inject constructor(
      * here instead of waiting up to 15 minutes for the refresh worker.
      */
     suspend fun recheck() {
+        // A special access (DND, "Modify system settings") can be granted from system settings
+        // while a visit is still open, and those screens give the app no callback of their own.
+        // The planner re-applies only when the new grant makes an armed action possible, so this
+        // is a no-op otherwise; without it, granting DND mid-visit left the phone on vibrate for
+        // the rest of the visit even though silent was armed.
+        routineCoordinator.reconcile()
         if (!settingsStore.isMonitoringEnabled()) return
         ensureRunning(fromBackground = false)
         when (fenceState.value?.status) {

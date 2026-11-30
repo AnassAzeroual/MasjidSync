@@ -57,13 +57,31 @@ object PresenceRules {
         distanceMeters == null || !DetectionPipeline.isInsideZone(distanceMeters, configuredRadiusMeters)
 
     /**
+     * How long a departure from this reading has to hold before it counts, or null when the reading
+     * is inside the drawn circle (nothing to confirm).
+     *
+     * A fix past the release margin gets [EXIT_DWELL_MILLIS]; one that is merely outside the drawn
+     * circle gets [OUTSIDE_CIRCLE_EXIT_MILLIS], so the wait is as short as the reading is
+     * convincing. The Home countdown reads this same number (and [departureConfirmed] uses it), so
+     * the time the user watches and the time the watch waits cannot disagree.
+     */
+    fun exitDwellMillis(
+        distanceMeters: Double,
+        configuredRadiusMeters: Int,
+        accuracyMeters: Float,
+    ): Long? {
+        if (DetectionPipeline.isInsideZone(distanceMeters, configuredRadiusMeters)) return null
+        val clear = distanceMeters > releaseDistanceMeters(configuredRadiusMeters, accuracyMeters)
+        return if (clear) EXIT_DWELL_MILLIS else OUTSIDE_CIRCLE_EXIT_MILLIS
+    }
+
+    /**
      * Whether a departure has held long enough to end the visit.
      *
      * [outsideForMillis] is how long usable fixes have kept the phone outside the drawn circle, or
-     * null when it has not been seen outside. A fix past the release margin only has to hold for
-     * [EXIT_DWELL_MILLIS]; anything less clear has to hold for [OUTSIDE_CIRCLE_EXIT_MILLIS], so
-     * the wait is as short as the reading is convincing. A fix inside the circle is never a
-     * departure, however long the clock has been running.
+     * null when it has not been seen outside. The wait is [exitDwellMillis] for the reading: short
+     * once the fix is clearly outside, a full minute while it is merely past the drawn circle. A
+     * fix inside the circle is never a departure, however long the clock has been running.
      */
     fun departureConfirmed(
         distanceMeters: Double,
@@ -72,8 +90,8 @@ object PresenceRules {
         outsideForMillis: Long?,
     ): Boolean {
         if (outsideForMillis == null) return false
-        if (DetectionPipeline.isInsideZone(distanceMeters, configuredRadiusMeters)) return false
-        val clear = distanceMeters > releaseDistanceMeters(configuredRadiusMeters, accuracyMeters)
-        return outsideForMillis >= if (clear) EXIT_DWELL_MILLIS else OUTSIDE_CIRCLE_EXIT_MILLIS
+        val dwell = exitDwellMillis(distanceMeters, configuredRadiusMeters, accuracyMeters)
+            ?: return false
+        return outsideForMillis >= dwell
     }
 }

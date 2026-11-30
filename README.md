@@ -36,6 +36,9 @@ builds are green. Device-only behaviours are marked with `TODO(device testing)`.
   phone parked on the rim, which is what the map shows — closes it after **a full minute** outside.
   Either way one stray reading cannot un-mute you mid-prayer. A geofence `EXIT` that a fresh fix
   confirms closes the visit at once.
+- While that wait runs, **the countdown is visible**: the Home pill reads *Leaving zone ·
+  confirming… 0:42*, and a silent notification counts the same seconds down on the lock screen and
+  in the shade, so you can tell GPS noise from a real departure without opening the app.
 - Detection keeps running in the background through a foreground service. It restarts after a
   reboot or app update, a 15-minute worker re-arms the geofences, and a **Quick Settings tile** turns
   detection on and off without opening the app.
@@ -48,8 +51,12 @@ builds are green. Device-only behaviours are marked with `TODO(device testing)`.
   notification and system volumes, two Do Not Disturb levels, flashlight, vibrate once, dim screen,
   shorter screen timeout, rotation lock, and arrival and exit notices.
 - The phone's state before arrival is captured once and put back exactly. Only what the app changed
-  is restored, one part at a time, and **Restore now** is there as a safety valve.
-- Without Do Not Disturb access, *Silent ringer* falls back to vibrate, so calls still stop ringing.
+  is restored, one part at a time; a restore the platform refuses stays pending and is retried
+  instead of being lost, and **Restore now** is there as a safety valve.
+- *Silent ringer* is the mode the routine always tries first. If Android refuses it (no Do Not
+  Disturb access, or an OEM policy), the phone falls back to vibrate so calls still stop ringing.
+  On many builds silent itself switches Do Not Disturb on for the visit, so the pre-arrival DND
+  state is captured and put back on exit too.
 - Each mosque has its own arrival mode: *full silent* runs the routine, *notify only* just logs the
   visit. Each mosque can also stop being tracked without being deleted.
 - A guard warns when sound is muted but no ringer action is armed (*calls can still ring*), with a
@@ -64,9 +71,10 @@ builds are green. Device-only behaviours are marked with `TODO(device testing)`.
   until you pan; there are *show all mosques* and *centre on me* buttons.
 - The zone that contains you is drawn **red**, using the same rule as the arrival check.
 - A presence pill reads *Outside Zone* or *Inside Zone*, or *confirming…*, *GPS too weak to
-  confirm*, *detection off* or *Leaving zone* while the app has not acted yet.
-- One status banner at a time: a missing location grant, detection off while you are inside, Do Not
-  Disturb access needed, or notifications blocked.
+  confirm*, *detection off* or *Leaving zone* while the app has not acted yet; a departure being
+  confirmed counts its remaining seconds down in the pill.
+- One status banner at a time: a missing location grant, detection off while you are inside, the
+  arrival routine paused, Do Not Disturb access needed, or notifications blocked.
 - The gold round **+** button at the bottom right saves wherever you are standing as a mosque;
   touch-and-hold anywhere drops a pin instead. The editor sheet
   sizes the circle from 20–100 m, then *Save & Activate*. New zones are numbered — *Mosque 1*,
@@ -216,7 +224,7 @@ routine offers **Resume routine**. Each mosque can opt out of the routine with *
 
 | Group | On arrival | Needs |
 |-------|-----------|-------|
-| Sound | Silent ringer, Vibrate instead (silent wins), Mute media, Mute alarm volume, Mute notification volume, Mute system sounds | DND access for the ring modes |
+| Sound | Silent ringer, Vibrate instead (silent wins), Mute media, Mute alarm volume, Mute notification volume, Mute system sounds | DND access for silent; vibrate works without it |
 | Focus | Do Not Disturb — total silence, Do Not Disturb — alarms only | DND access |
 | Device | Flashlight on, Vibrate once, Dim the screen, Shorten screen timeout, Lock rotation off | `WRITE_SETTINGS` for the display rows |
 | Notice | Arrival notice | — |
@@ -235,20 +243,30 @@ which asks the pure `routine/RoutinePlanner.kt` what the phone should be doing *
 own the routine: an open visit at a tracked *full silent* mosque, and an open prayer-silence window.
 So a visit ending inside a prayer window lifts only the device half and keeps the phone quiet, a
 notify-only exit never touches another mosque's silence, a repeated `ENTER` never re-mutes volumes
-you raised by hand, and granting DND access mid-visit makes the next pass finish the job. *Restore
-now* while still inside holds the routine off until a new visit starts or every owner is gone.
+you raised by hand, and an access grant is picked up when the app returns to the foreground:
+`MonitoringController.recheck()` reconciles the routine, so granting DND mid-visit upgrades a
+vibrate fallback to silent and a refused restore is retried. *Restore now* while still inside holds
+the routine off until a new visit starts or every owner is gone.
 
-**Without Do Not Disturb access** Android refuses any change into or out of silent ring mode, but
-still allows normal ↔ vibrate. *Silent ringer* therefore falls back to **vibrate** — calls stop
-ringing instead of the arrival doing nothing to the ringer — and a phone that is already silent is
-left alone. Grant DND access for a fully silent ringer (`RoutineEngine.ringTarget`).
+**Silent is always the first choice.** The routine writes `RINGER_MODE_SILENT` even when the app
+cannot see Do Not Disturb access, because that check can lag or disagree with what the platform
+accepts. If the platform refuses it, the engine falls back to **vibrate** — calls stop ringing
+instead of the arrival doing nothing to the ringer — and a phone that is already silent is left
+alone. The result is read back from the persisted `Settings.Global.MODE_RINGER`, not from
+`AudioManager.getRingerMode()`, which on some builds reports the effective mode (DND can make it
+read silent while the stored mode is vibrate).
 
-> **Platform note.** On some builds `STREAM_SYSTEM` is one of the streams the ring mode governs
-> (`adb shell dumpsys audio` → `ringer mode affected streams = 0x1a6` includes `STREAM_SYSTEM`).
-> Muting it then zeroes the ring stream and lets AudioService re-derive the ring mode as VIBRATE a
-> moment later, undoing a silent ringer. The engine therefore skips that write whenever a ring-mode
-> action is armed — the ring mode already mutes those streams — re-asserts the ring mode last, and
-> the Settings row says "already handled by the ring mode".
+> **Platform note.** `STREAM_SYSTEM` and `STREAM_NOTIFICATION` are streams the ring mode governs on
+> both test devices (`adb shell dumpsys audio` → `ringer mode affected streams = 0x1a6` /
+> `0x126`; both include those bits). Zeroing either makes AudioService re-derive the ring mode from
+> the volume policy a moment later, which is how "Vibrate instead" used to beat "Silent ringer".
+> The engine therefore writes neither stream whenever a ring-mode action is armed — the mode
+> already mutes them — and re-asserts the ring mode last, checking it again after a settle gap. The
+> Settings rows say "already handled by the ring mode".
+>
+> Silent also switches Do Not Disturb on for the visit on many builds, so the DND filter is
+> captured whenever silent (or a DND action) is armed and put back **before** the ring mode on
+> exit. A restore the platform refuses keeps its part pending in the snapshot.
 
 Settings also guards the easiest mistake in the whole app: muting every stream while leaving the
 ringer alone, which produces a phone that still rings inside the mosque. When no ringer action is
@@ -360,7 +378,7 @@ paint may flicker red/grey while the routine holds, for at most that minute. A f
 still in flight when detection is switched off opens nothing.
 
 ```powershell
-.\gradlew.bat :app:testDebugUnitTest   # 131 tests: ZoneBoundaryTest, PresenceRulesTest, RoutinePlannerTest, WatchCadenceTest, GeofenceSelectionTest, ZonePresenceTest, DetectionSummaryTest, NextPrayerTest, CsvTest, MosqueAutoNameTest, HistoryStatsTest, ...
+.\gradlew.bat :app:testDebugUnitTest   # 137 tests: ZoneBoundaryTest, PresenceRulesTest, RoutinePlannerTest, RoutineSnapshotTest, WatchCadenceTest, GeofenceSelectionTest, ZonePresenceTest, DetectionSummaryTest, NextPrayerTest, CsvTest, MosqueAutoNameTest, HistoryStatsTest, ...
 .\tools\zone-boundary-sweep.ps1 -Mosque "Al-Noor"                 # emulator: real positions vs the drawn circle
 .\tools\zone-boundary-sweep.ps1 -Mosque "Al-Noor" -WatchArrival   # ... and a real geofence-driven arrival
 ```

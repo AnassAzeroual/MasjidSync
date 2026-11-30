@@ -42,6 +42,7 @@ class PresenceEngine @Inject constructor(
     private val coordinator: RoutineCoordinator,
     private val settingsStore: SettingsStore,
     private val notifier: Notifier,
+    private val zoneWatch: ZoneWatch,
 ) {
     private val mutex = Mutex()
 
@@ -69,10 +70,12 @@ class PresenceEngine @Inject constructor(
         if (!outcome.confirmed) return@withLock false
 
         val entry = attendanceRepository.recordEntry(mosqueId, method = outcome.method)
-        if (entry.isNew && RoutineAction.ARRIVAL_NOTICE in settingsStore.getRoutineActions()) {
-            notifier.notifyEntry(mosqueId, mosque.name, outcome.method)
-        }
+        // The notice belongs to the editable routine, so a paused routine must not post it. It is
+        // also sent *after* the routine has run: posting it first made the arrival chime and buzz
+        // play over a phone that was about to be silenced.
+        val announce = entry.isNew && routineArmed(RoutineAction.ARRIVAL_NOTICE)
         coordinator.reconcile(newVisit = entry.isNew && mosque.alertMode == AlertMode.FULL_SILENT)
+        if (announce) notifier.notifyEntry(mosqueId, mosque.name, outcome.method)
         true
     }
 
@@ -104,19 +107,25 @@ class PresenceEngine @Inject constructor(
 
     /** Ends every visit, for when detection is switched off: nothing would ever end them otherwise. */
     suspend fun endAllVisits() = mutex.withLock {
+        zoneWatch.dismissAll()
         attendanceRepository.closeAllOpen()
         coordinator.reconcile()
     }
 
     private suspend fun closeVisit(mosqueId: Long, name: String?, announce: Boolean) {
+        // The watch may still be counting this departure down; the visit is closing now, so the
+        // countdown (and its notification) must not outlive it.
+        zoneWatch.dismiss(mosqueId)
         val closed = attendanceRepository.recordExit(mosqueId)
-        if (announce && closed > 0 && name != null &&
-            RoutineAction.EXIT_NOTICE in settingsStore.getRoutineActions()
-        ) {
+        if (announce && closed > 0 && name != null && routineArmed(RoutineAction.EXIT_NOTICE)) {
             notifier.notifyExit(mosqueId, name)
         }
         coordinator.reconcile()
     }
+
+    /** True when the routine gate is on and [action] is armed; a paused routine posts nothing. */
+    private suspend fun routineArmed(action: RoutineAction): Boolean =
+        settingsStore.isAutoSilentEnabled() && action in settingsStore.getRoutineActions()
 
     private fun usable(fix: LocationSample): Boolean =
         PresenceRules.isUsable(fix, System.currentTimeMillis())

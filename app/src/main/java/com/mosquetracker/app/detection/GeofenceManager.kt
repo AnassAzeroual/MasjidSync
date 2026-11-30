@@ -129,7 +129,10 @@ class GeofenceManager @Inject constructor(
             .setCircularRegion(
                 latitude,
                 longitude,
-                geofenceRadius.toFloat(),
+                // The fence has to be the same circle the map draws and the arrival test uses,
+                // including the default radius for a legacy row that carries none. A raw zero
+                // would make Play Services reject the whole registration batch.
+                DetectionPipeline.zoneRadiusMeters(geofenceRadius).toFloat(),
             )
             .setExpirationDuration(Geofence.NEVER_EXPIRE)
             .setTransitionTypes(

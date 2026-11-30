@@ -34,9 +34,15 @@ Snapshot at time of writing:
 - SDK: `minSdk 26`, `compileSdk 37`, `targetSdk 37`
 - Toolchain: AGP **9.4.1**, Gradle **9.6.0**, Kotlin (built-in via AGP) **2.2.10**, KSP **2.3.12**,
   Compose BOM **2026.09.00**
-- Status: debug + release builds green, 131 unit tests pass, `lintDebug` exits 0
+- Status: debug + release builds green, **142** unit tests pass, `lintDebug` exits 0
   (warnings only: version-currency + three pre-existing `ClickableViewAccessibility` in `HomeScreen`).
-- Branch **`fix/presence-routine-robustness`** (uncommitted, awaiting review):
+- **Routine hardening (2026-11-29, §5.36):** "silent not winning" fixed at its platform cause —
+  `STREAM_NOTIFICATION` (not just `STREAM_SYSTEM`) is left to the ring mode, the ring mode is
+  verified against `Settings.Global.MODE_RINGER`, the DND filter is captured whenever silent is
+  armed and restored before the ring mode, failed restores stay pending and retry, a foreground
+  resume reconciles so a mid-visit DND grant upgrades vibrate → silent, arrival notices post after
+  the mute, and Home shows a paused-routine banner. Verified on `emulator-5554` (§8).
+- Presence/routine work **merged into `main`** (`1f1a2aa`; phases 1–4):
   - Phase 1 — presence/routine rewrite: `PresenceEngine` + `RoutineCoordinator`/`RoutinePlanner`,
     vibrate fallback without DND, usable-fix rules + exit dwell (20 s clearly outside, 1 min outside
     the circle — §5.32), fence-exit re-check,
@@ -50,14 +56,14 @@ Snapshot at time of writing:
     Settings, Qibla rolls at midnight and shows tomorrow's Fajr after Isha (§5.29).
   - Phase 4 — hardening: no backup / device transfer, CSV formula defusing, one notification slot
     per mosque, docs drift fixed (§5.30).
-  - **Verified on `emulator-5554` (2026-10-17), not yet on the S25:** boundary sweep 90/95/99 m
-    *Inside*, 101/105/110 m *Outside*, `GEOFENCE` arrival row from 250 m out; inside → ring, media
-    and notification streams muted, entry notice in slot `visit-2`; 300 m out → streams restored,
-    the same slot now reads "Left test2"; 110 m out → *Leaving zone · confirming…* for ~2 s, then the
-    re-checked fence `EXIT` closed the visit; Settings read "Watching 1 mosque zone(s) with Android
-    geofences"; switching detection off inside → visit closed, sound restored, pill *Inside Zone ·
-    detection off* + "Detection is off" banner, its *Turn on* re-opened the visit and re-muted;
-    Qibla footer names both sources, next prayer marked.
+  - **Verified on `emulator-5554` (2026-10-17), with the same build installed on the S25:** boundary
+    sweep 90/95/99 m *Inside*, 101/105/110 m *Outside*, `GEOFENCE` arrival row from 250 m out;
+    inside → ring, media and notification streams muted, entry notice in slot `visit-2`; 300 m out
+    → streams restored, the same slot now reads "Left test2"; 110 m out → *Leaving zone ·
+    confirming…* for ~2 s, then the re-checked fence `EXIT` closed the visit; Settings read
+    "Watching 1 mosque zone(s) with Android geofences"; switching detection off inside → visit
+    closed, sound restored, pill *Inside Zone · detection off* + "Detection is off" banner, its
+    *Turn on* re-opened the visit and re-muted; Qibla footer names both sources, next prayer marked.
 - Routine: **editable** (one switch per action, catalogue in `model/RoutineAction.kt`); a full
   armed entry→exit cycle is verified on-device, see §8.
 - UI: **MasjidSync** Home map, History dashboard (§5.33), grouped Settings editor (§5.34),
@@ -80,6 +86,11 @@ Snapshot at time of writing:
   otherwise) and the Home pill turns red with it, so the map, the badge and the arrival check all
   say the same thing. Same styling while placing a new zone. Verified on the S25 (red circle + red
   *Inside Zone* pill with the phone inside, green + grey *Outside Zone* after moving it away).
+- Departure countdown: while the software watch holds an exit through its dwell, the Home pill reads
+  *Leaving zone · confirming… 0:42* and a silent chronometer notification counts the same seconds
+  down on the lock screen/shade (§5.37). It is derived from the same `PresenceRules.exitDwellMillis`
+  the engine decides with, and is dismissed on re-entry, on confirmation, or when detection stops.
+  Unit-tested (`PresenceRulesTest`); built and linted, not yet device-verified.
 - Moving a mosque: **press and hold a saved pin, then drag it** — circle follows the finger, a chip
   reads the live distance / inside-outside, release saves the new position, re-registers the fence
   and runs the matching verification pass itself (§5.24). Verified on `emulator-5554` (grab offset
@@ -197,7 +208,7 @@ The prayer-silence feature reuses the routine's sound subset (`RoutineAction.SOU
 
 | Group | On arrival | Needs |
 |---|---|---|
-| Sound | Silent ringer, Vibrate instead (silent wins), Mute media, Mute alarm volume, Mute notification volume, Mute system sounds | DND access for the ring modes |
+| Sound | Silent ringer, Vibrate instead (silent wins), Mute media, Mute alarm volume, Mute notification volume, Mute system sounds | DND access for silent; vibrate works without it |
 | Focus | Do Not Disturb (total silence), Do Not Disturb (alarms only) | DND access |
 | Device | Flashlight on, Vibrate once, Dim the screen, Shorten screen timeout, Lock rotation off | WRITE_SETTINGS for the display rows |
 | Notice | Arrival notice | — |
@@ -209,15 +220,19 @@ pending rather than silently dropping it, and Settings offers **Restore now** as
 `routine/RoutineEngine.kt` snapshots the pre-arrival state once (not per ENTER) into
 `routine_snapshot` and puts back exactly what it changed. Two hard-won quirks are baked in:
 
-1. **The ring mode is written last and re-asserted.** `STREAM_SYSTEM` is one of the streams the
-   ring mode governs (`dumpsys audio` → `ringer mode affected streams = 0x1a6`), so muting it
-   re-derives the ring mode as VIBRATE a moment later and undoes a silent ringer. The
-   `MUTE_SYSTEM` write is therefore skipped whenever a ring-mode action is armed (it is redundant
-   then) and `setRingModeAndSettle` re-checks after a short gap.
+1. **The ring mode is written last and re-asserted.** `STREAM_SYSTEM` **and `STREAM_NOTIFICATION`**
+   are streams the ring mode governs (`dumpsys audio` → `ringer mode affected streams = 0x1a6` on
+   the emulator, `0x126` on the S25 — both include those bits), so zeroing either re-derives the
+   ring mode from the volume policy a moment later and can undo a silent ringer. The `MUTE_SYSTEM`
+   and `MUTE_NOTIFICATION` writes are therefore skipped whenever a ring-mode action is armed (the
+   mode already mutes those streams), and `setRingModeAndSettle` re-checks the persisted
+   `Settings.Global.MODE_RINGER` after a settle gap. The notification skip is the fix for "vibrate
+   beat silent" (§5.36).
 2. **Every action is best-effort.** Missing access, no flash unit, or an OEM refusal means the
    action is skipped, and the affected value is left out of the snapshot so nothing is restored to
-   a value we never set. The one exception is the ringer: without DND access *Silent ringer* falls
-   back to **vibrate** (Android allows normal ↔ vibrate without DND), see §5.27.
+   a value we never set. Silent is always attempted first even when DND access looks missing; if
+   the platform refuses it, the engine falls back to **vibrate** (Android allows normal ↔ vibrate
+   without DND), see §5.27 and §5.36. A restore the platform refuses keeps its part pending (§5.36).
 
 Nothing calls `RoutineEngine.apply/revert` directly any more except `RoutineCoordinator`; Settings,
 the presence engine, the prayer workers and the monitoring controller all call `reconcile()`.
@@ -329,14 +344,23 @@ Column names intentionally mirror the original spec so the SQLite file is inspec
     live value is still the original one. Without it, granting DND or WRITE_SETTINGS *after* the
     first arrival would leave those fields unset for good — the routine would silence/dim/lock on
     every later arrival and never put any of it back.
-20. **The ring mode is the last audio write and is re-asserted** (`setRingModeAndSettle`).
-    `STREAM_SYSTEM` is one of the streams the ring mode governs on this build
-    (`dumpsys audio` → `ringer mode affected streams = 0x1a6` includes `STREAM_SYSTEM`), so muting
-    it zeroes the ring stream and makes AudioService re-derive the ring mode as VIBRATE a moment
-    later — silently undoing "Silent ringer". `applyOnArrival` therefore skips the `MUTE_SYSTEM`
-    write while a ring-mode action is armed (redundant in that case: the ring mode already mutes
-    those streams), and the Settings row reads "already handled by the ring mode". Do not "fix" the
-    skip without re-testing a full armed cycle on `MUTE_SYSTEM` + `SILENT_RINGER`.
+    The DND filter is captured whenever `SILENT_RINGER` (or a DND action) is armed, because silent
+    itself can switch DND on; `restoreSound` puts the filter back **before** the ring mode. A
+    restore the platform refuses (leaving silent while DND access is revoked, a missing
+    WRITE_SETTINGS) is **not** dropped from the snapshot: only the parts that actually landed are
+    cleared, so the next reconcile or *Restore now* retries them (§5.36).
+20. **The ring mode is the last audio write and is verified against the persisted mode.**
+    `STREAM_SYSTEM` **and `STREAM_NOTIFICATION`** are ringer-mode-affected streams on both the
+    emulator (`dumpsys audio` → `0x1a6`) and the S25 (`0x126`), so writing either re-derives the
+    ring mode from the volume policy a moment later — the real reason "Vibrate instead" appeared
+    to beat "Silent ringer", because the default `MUTE_NOTIFICATION` was doing it. `applyOnArrival`
+    therefore skips both writes while a ring-mode action is armed and writes that mode last; the
+    Settings rows read "already handled by the ring mode". `setRingModeAndSettle` waits out the
+    re-derivation, confirms again after an extra gap, and reads `Settings.Global.MODE_RINGER`
+    instead of `AudioManager.getRingerMode()` (the latter can report the effective, DND-influenced
+    mode — the emulator read SILENT while the stored mode was VIBRATE). Silent is always attempted
+    first; a refusal falls back to vibrate (§5.36). Do not "fix" the skip or the persisted read
+    without re-testing a full armed cycle on `MUTE_NOTIFICATION` + `MUTE_SYSTEM` + `SILENT_RINGER`.
 21. **The satellite basemap needs a hand-built tile source.** `model/MapLayer.kt` is the catalogue
     (label, description, credit, `tileSource`); the stored value is the enum name (`map_layer`),
     decoded by `MapLayer.fromStorage`, which falls back to `STREETS` for anything unknown. Esri's
@@ -454,9 +478,25 @@ Column names intentionally mirror the original spec so the SQLite file is inspec
       for a new visit.
     - `routine/RoutineCoordinator.kt` is the single door (mutex). *Restore now* while an owner remains
       sets `routine_suppressed`; only a new full-silent visit or every owner leaving clears it.
-    - `RoutineEngine.ringTarget(wanted, dndGranted, currentMode)`: with DND → silent (silent wins) or
-      vibrate; without DND → vibrate, or leave alone if the phone is already silent. `MUTE_SYSTEM` is
-      skipped and `systemVolume` not captured whenever a ring-mode change will actually be made.
+    - `RoutineEngine.ringTarget(wanted, dndGranted, currentMode)`: silent wins and is always
+      attempted; when the platform refuses it, `ringFallback` writes vibrate. Vibrate-only respects
+      the one asymmetry — normal → vibrate is allowed without DND access, leaving silent is not.
+      `MUTE_NOTIFICATION` and `MUTE_SYSTEM` are skipped, and their volumes not captured, whenever a
+      ring-mode change will actually be made (the mode owns those streams, §5.20). The result is
+      verified through `Settings.Global.MODE_RINGER`.
+    - **Access grants are picked up on resume.** `MonitoringController.recheck()` (called from
+      `MainActivity.onStart` and after any permission result) now reconciles the routine before its
+      monitoring checks. The planner's `accessGained` branch was previously unreachable in
+      practice: granting DND mid-visit never caused a pass, so the phone stayed on vibrate for the
+      rest of the visit. It now upgrades vibrate → silent as soon as the app comes back.
+    - **Restores are honest.** `RoutineEngine.revert`/`restoreNow` drop a snapshot field only when
+      the write actually landed; a refused ring-mode/DND/device restore stays pending and is
+      retried on the next reconcile (or by *Restore now*). A phone stuck in silent/DND therefore
+      keeps the only record of how to get out instead of losing it.
+    - **Notices follow the routine gate and the mute.** `PresenceEngine` posts the arrival notice
+      *after* the routine has run (so the entry chime does not play over a phone being silenced)
+      and only while `auto_silent` is on; the exit notice is gated the same way. A paused routine
+      no longer posts either notice.
     - `detection/PresenceEngine.kt` (mutex) owns enter/exit. Enter skips untracked mosques; evidence
       is the carried fix if usable, else `lastKnown()` then `current()`. Fence `EXIT` is re-checked
       against a fresh `current()` fix (`PresenceRules.fenceExitConfirmed`: only a usable fix *inside*
@@ -520,9 +560,11 @@ Column names intentionally mirror the original spec so the SQLite file is inspec
     - **Background location on Android 11+** can only be granted on the app's settings page, so that
       banner deep-links there (`openAppDetailsSettings`, `ui/common/SystemSettings.kt`); on Android 10 it
       is still a runtime prompt.
-    - **Grants made in system settings re-arm the fences.** `MonitoringController.recheck()` (called
-      from `MainActivity.onStart` and after any permission result) runs `ensureRunning` and
-      re-registers the fences when the last `FenceStatus` was a permission refusal or `FAILED`.
+    - **Grants made in system settings re-arm the fences and the routine.** `MonitoringController.recheck()`
+      (called from `MainActivity.onStart` and after any permission result) first reconciles the
+      routine — so a DND grant made mid-visit upgrades vibrate → silent and a previously refused
+      restore is retried — then runs `ensureRunning` and re-registers the fences when the last
+      `FenceStatus` was a permission refusal or `FAILED`.
     - **Settings** uses `ui/settings/DetectionSummary.kt` (pure, `DetectionSummaryTest`) in its
       read-only overview: off / nothing tracked / starting / watching N / nearest 100 of N / arming /
       not armed for lack of precise or "all the time" location / refused. The old switch is removed (§5.34).
@@ -531,10 +573,13 @@ Column names intentionally mirror the original spec so the SQLite file is inspec
       open; *confirming…* inside the circle before that; *GPS too weak to confirm* when the fix fails
       `PresenceRules.isUsable`; *detection off* inside with the switch off; *Leaving zone · confirming…*
       outside with a visit still open (the exit dwell — 20 s clearly outside, a minute on the rim,
-      §5.32). Red for the inside states.
+      §5.32). While that dwell runs, `ZonePill` also counts the remaining seconds down from
+      `ZoneWatch.pendingExits` (§5.37). Red for the inside states.
     - **Home banners**, one at a time in this order: missing location grant → "Detection is off" (inside
-      a zone with the switch off, "Turn on") → "Do Not Disturb access needed" (an armed on-arrival action
-      needs DND and it is not granted) → notifications.
+      a zone with the switch off, "Turn on") → "Arrival routine is paused" (a visit is open but
+      `auto_silent` is off, so the pill says *Inside Zone* while nothing was silenced; "Resume") →
+      "Do Not Disturb access needed" (an armed on-arrival action needs DND and it is not granted) →
+      notifications.
     - **Qibla.** Times are recomputed only when the fix moves ≥ 1 km or the date changes (the 30 s
       ticker rolls it at midnight); tomorrow's Fajr is computed too, so after Isha the countdown is
       `Fajr (tomorrow)` (`QiblaViewModel.nextPrayerAfter`, `NextPrayerTest`). Tomorrow always comes from
@@ -600,8 +645,12 @@ Column names intentionally mirror the original spec so the SQLite file is inspec
       rather than what the margin allows. It only advances on usable fixes: a minute without readings
       is not a minute outside. At the watch's own pace (INSIDE 20 s while a visit is open) the minute
       lands after ~3 fixes.
-    - Untouched: the fence-`EXIT` re-check, pin moves, and the *Leaving zone · confirming…* pill,
-      which now lasts at most a minute.
+    - **The wait is visible (§5.37).** `ZoneWatch` publishes `pendingExits` while a visit is open and
+      the phone is outside; the Home pill counts that deadline down and a silent notification mirrors
+      it. The countdown and `departureConfirmed` share `PresenceRules.exitDwellMillis`, so the pill
+      cannot show 0:00 before the engine would release.
+    - Untouched: the fence-`EXIT` re-check and pin moves. The *Leaving zone · confirming…* pill still
+      lasts at most a minute; it now counts that minute down (§5.37).
 33. **History is a day/week dashboard with per-mosque drilldown.**
     - Gold Today and green This week totals, a seven-day activity chart, all-time total and day streak
       precede Today / This week / All time filters. Each mosque card shows its selected-period count;
@@ -685,6 +734,82 @@ Column names intentionally mirror the original spec so the SQLite file is inspec
       No app runtime exceptions; original emulator database/preferences/tiles/display/animation settings
       restored after removing test monitoring. No physical-phone installation.
       Final debug/release builds, all 131 tests and lint passed with zero Kotlin compiler warnings.
+36. **Silent mode beats vibrate — the platform bug chain fixed 2026-11-29.**
+    Reported on the S25: with both *Silent ringer* and *Vibrate instead* armed, entering a mosque
+    left the phone vibrating. Deep analysis found several independent causes; all are fixed.
+    - **`STREAM_NOTIFICATION` is ringer-mode-affected.** The default `MUTE_NOTIFICATION` action
+      zeroed a stream AudioService uses to re-derive the ring mode (`0x1a6` on the emulator,
+      `0x126` on the S25), so the platform could flip a just-written SILENT back to VIBRATE. Only
+      `MUTE_SYSTEM` was skipped. Both streams are now left to the ring mode whenever a ring-mode
+      action is armed (§5.20), and neither volume is captured (the mode restores them).
+    - **The read-back could lie.** `AudioManager.getRingerMode()` can report the effective mode —
+      with DND on the emulator read SILENT while the stored mode was VIBRATE — so the old settle
+      loop could declare success and stop. `setRingModeAndSettle` now waits, confirms again, and
+      reads `Settings.Global.MODE_RINGER`; silent is always attempted first and only falls back to
+      vibrate when the persisted mode refuses it.
+    - **Silent toggles DND itself.** On AOSP the silent write turned DND on (`zen_mode 1`), but the
+      snapshot only captured the interruption filter when a DND action was armed, so leaving the
+      mosque restored the ringer and left DND on. The filter is now captured whenever `SILENT_RINGER`
+      (or a DND action) is armed and restored **before** the ring mode.
+    - **A failed restore lost its record.** `revert`/`restoreNow` cleared the snapshot fields even
+      when the platform refused the write (leaving silent with DND access revoked, missing
+      WRITE_SETTINGS), so the phone could stay stuck with no retry. Only landed parts are cleared;
+      the rest stay pending and are retried by the next reconcile or *Restore now*.
+    - **Mid-visit grants never reconciled.** The planner's `accessGained` branch existed, but no
+      caller ran it when the user returned from the DND access screen. `MonitoringController.recheck`
+      (app `onStart`, permission results) now reconciles before its monitoring checks.
+    - **Entry notice played before the mute.** `PresenceEngine.enter` posted the arrival notice
+      before calling the coordinator, so its chime/buzz played on a phone that was about to be
+      silenced. The notice is posted after the routine; both notices are also gated by
+      `auto_silent`, matching the "routine paused" state the UI shows.
+    - **`VIBRATE_RINGER` no longer claims to need DND access** (normal ↔ vibrate is allowed without
+      it); the DND banners now fire only for actions that really need the grant. *Silent ringer*'s
+      description tells the user about the grant.
+    - **Fence radius consistency.** `toGeofence` now uses `DetectionPipeline.zoneRadiusMeters`, so a
+      legacy mosque with radius 0 gets the same 50 m circle the map draws instead of a zero-radius
+      fence that can make Play Services reject the whole batch.
+    - **Home explains a paused routine** with a banner (visit open + `auto_silent` off) and a
+      one-tap *Resume*.
+    Verified on `emulator-5554` (2026-11-29, final build): both ringer actions armed + DND access →
+    60 m zone entry left `mode_ringer=0`, `zen_mode=1`, media/alarm muted; exit restored
+    `mode_ringer=2`, `zen_mode=0`, media 5 / alarm 6 / notification 5, empty snapshot. DND revoked →
+    entry attempted silent, failed, and settled on `mode_ringer=1` (vibrate) with DND untouched.
+    New `RoutineSnapshotTest` (4) and updated planner ring tests; 137 unit tests total.
+37. **A departure shows its countdown while it is being confirmed.**
+    Requested: "when the phone is just leaving the zone … and the app is confirming, I need to see a
+    countdown" — the confirmation window is real (unstable GPS vs. a real departure) but was only
+    ever visible as static text.
+    - **One clock, two consumers.** `PresenceRules.exitDwellMillis(distance, radius, accuracy)`
+      returns null inside the circle, `EXIT_DWELL_MILLIS` (20 s) past the release distance, else
+      `OUTSIDE_CIRCLE_EXIT_MILLIS` (60 s). `departureConfirmed` now delegates to it, and the UI reads
+      it too, so the countdown cannot drift from the decision the watch makes.
+    - **`ZoneWatch` publishes `pendingExits: StateFlow<Map<Long, PendingExit>>`.** A `PendingExit`
+      carries mosque id/name, the first usable outside timestamp (`outsideSince`) and the applicable
+      dwell; `deadlineMillis` is their sum. It is created only while the mosque has an open visit
+      (nothing to confirm otherwise), survives an unusable fix (the map is seeded from the previous
+      value and only usable readings rewrite or clear it), and is trimmed when the visit closes, the
+      mosque is untracked/deleted, or the decision is enqueued.
+    - **Home pill.** `HomeViewModel.exitCountdownMillis` combines that flow with a one-second ticker
+      (`WhileSubscribed(5 s)`), taking the soonest deadline and clamping at zero. `ZonePill` collects
+      it *inside the pill* — not in `HomeScreen` — so the tick does not recompose the map and every
+      panel, and shows `Leaving zone · confirming… m:ss`
+      (`DateUtils.formatElapsedTime`, rounded up). The pill's live region is suppressed while the
+      number is ticking (TalkBack would otherwise announce it every second) and restored for the
+      static states.
+    - **Notification.** `Notifier.notifyExitPending` posts a low-priority notification on the
+      detection channel, tag `exit-<mosqueId>` / id 2 (separate from the visit notices and the
+      foreground service), titled "Leaving <mosque>" with a native chronometer counting down to the
+      deadline (`setUsesChronometer` + `setChronometerCountDown`, API 24+). It is silent
+      (`IMPORTANCE_LOW`, `setOnlyAlertOnce`), reposted only when the name or deadline changes, and
+      `setTimeoutAfter(remaining + 2 min)` is a safety net if the process is killed mid-countdown.
+    - **Dismissal is the single close path.** `PresenceEngine.closeVisit` (fence, watch, pin-move and
+      forced exits) calls `ZoneWatch.dismiss(id)`; `endAllVisits` (detection off) calls
+      `dismissAll()`. Both cancel the notification and stop the countdown before the visit is
+      recorded closed. A fence `EXIT` confirmed by a fresh fix still closes immediately — there is
+      no dwell to show in that path.
+    - Not device-verified yet. Build bar: debug + release APK, `lintDebug` exit 0, **142** unit tests
+      (five new in `PresenceRulesTest`: inside/null, short dwell, long dwell, accuracy-widened
+      release distance, and countdown == `departureConfirmed` boundary).
 
 ---
 
@@ -695,15 +820,18 @@ $env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"
 
 .\gradlew.bat :app:assembleDebug        # debug APK  → app/build/outputs/apk/debug/app-debug.apk
 .\gradlew.bat :app:assembleRelease      # R8 + resource shrinking → app/build/outputs/apk/release/app-release.apk
-.\gradlew.bat :app:testDebugUnitTest    # JUnit 4 + kotlinx-coroutines-test (131 tests)
+.\gradlew.bat :app:testDebugUnitTest    # JUnit 4 + kotlinx-coroutines-test (142 tests)
 .\gradlew.bat :app:lintDebug            # must exit 0
 ```
 
 Unit tests worth knowing: `ZoneBoundaryTest` (the inside/outside rule — boundary, the
 accuracy-touches-but-does-not-count case, that the pipeline agrees with the map's pill, and the
 software watch's enter/hold/release branches; §5.23, §5.25, §5.32), `PresenceRulesTest` (usable fixes,
-accuracy-aware release, fence-exit re-check, departure dwell), `RoutinePlannerTest` (owners, suppression,
-access gained, partial lift, one-shots, `ringTarget` fallback; §5.27), `WatchCadenceTest` (background
+accuracy-aware release, fence-exit re-check, departure dwell, and the countdown agreeing with the
+release decision; §5.37), `RoutinePlannerTest` (owners, suppression,
+access gained, partial lift, one-shots, `ringTarget`/`ringFallback` precedence; §5.27),
+`RoutineSnapshotTest` (fill-gaps merge and pending-restore contract; §5.19, §5.36),
+`WatchCadenceTest` (background
 watch pace bands; §5.28), `GeofenceSelectionTest` (nearest-100 fence cap; §5.28), `ZonePresenceTest`
 (Home pill states), `DetectionSummaryTest` (Settings fence status), `NextPrayerTest` (tomorrow's Fajr
 after Isha; all §5.29), `CsvTest` (quoting + formula defusing; §5.30), `MosqueAutoNameTest`
@@ -759,6 +887,20 @@ Static APK verification (no device needed):
 
 ## 8. DEVICE VERIFICATION (emulator RESOLVED via a local workaround; manual pass still TODO)
 
+- **Status (2026-11-29, silent/vibrate + DND round trip):** `emulator-5554`, final build. With both
+  *Silent ringer* and *Vibrate instead* armed and DND access granted, saving a mosque at the mock
+  position (60 m zone, phone at its centre) opened a visit and set `mode_ringer=0`, `zen_mode=1`,
+  media 0 / alarm 1; the app read mode 2 from `Settings.Global.MODE_RINGER` before the write and
+  needed a second attempt before SILENT confirmed. Moving ~1.4 km out closed the visit and restored
+  `mode_ringer=2`, `zen_mode=0`, media 5 / alarm 6 / notification 5, with `routine_snapshot` cleared.
+  With DND access revoked, entry attempted silent, failed on all three reads, and fell back to
+  `mode_ringer=1` (vibrate) with DND untouched. Granting DND mid-visit and bringing the app back to
+  the foreground ran the `accessGained` pass (the snapshot's `dnd_granted` changed to true) — the
+  reapply is now triggered; during that probe `AudioManager.getRingerMode()` reported SILENT while
+  the stored mode was VIBRATE, which is why the engine reads `Settings.Global.MODE_RINGER`. Reset an
+  emulator between runs with `adb shell cmd notification set_dnd off` and
+  `adb shell cmd audio set-ringer-mode NORMAL`; those shell probes can otherwise leave DND/ringer
+  out of step.
 - **Status (2026-10-14):** the emulator now **boots and runs the app**. `emulator -list-avds` reports
   `Medium_Phone` and `Small_Phone`; a cold boot completed in ~38.7 s; `app-debug.apk` installed and
   `com.mosquetracker.app.debug/com.mosquetracker.app.MainActivity` became `topResumedActivity` with no
@@ -770,9 +912,13 @@ Static APK verification (no device needed):
   `ringer mode affected streams = 0x126` (a different set from the emulator's `0x1a6`, but it still
   includes `STREAM_SYSTEM`), yet writing that stream lands on NORMAL rather than VIBRATE, and
   `set-ringer-mode SILENT` sticks — so the skip in §5.20 is harmless there and the ring mode is the
-  real lever. Access to check when a user reports "nothing happens": Do Not Disturb access (ring
-  mode + DND actions) and "Modify system settings" (the display rows), plus the *Run the routine on
-  arrival* master switch. `adb shell cmd notification allow_dnd <pkg>` grants the first for testing.
+  real lever. **Follow-up (2026-11-29, §5.36):** `0x126` also includes `STREAM_NOTIFICATION`, and
+  that stream — zeroed by the default `MUTE_NOTIFICATION` action — was the practical way a silent
+  write was being re-derived to VIBRATE. Both streams are now skipped when a ring-mode action is
+  armed, and the ring mode is verified through `Settings.Global.MODE_RINGER`. Access to check when a
+  user reports "nothing happens": Do Not Disturb access (ring mode + DND actions) and "Modify system
+  settings" (the display rows), plus the *Run the routine on arrival* master switch.
+  `adb shell cmd notification allow_dnd <pkg>` grants the first for testing.
 - **Status (2026-10-17, editable routine):** `RingerController` was replaced by `routine/RoutineEngine.kt`
   plus the `model/RoutineAction.kt` catalogue; the Settings "My Routine" card is now an editor with
   one switch per action. Verified on `emulator-5554` with `adb emu geo fix`:
@@ -780,12 +926,12 @@ Static APK verification (no device needed):
   24 (from 102); exit → ringer NORMAL, media 5, alarm 6, notification 1, brightness 102 — exactly
   the captured pre-arrival values, with `routine_snapshot` cleared from DataStore. Action toggles
   survive a force-stop + relaunch.
-  **Quirk found and fixed:** on this build `STREAM_SYSTEM` is one of the ringer-mode-affected
-  streams (`dumpsys audio`: `ringer mode affected streams = 0x1a6`, which includes `STREAM_SYSTEM`),
-  so writing it zeroes the ring stream and lets AudioService re-derive the ring mode as VIBRATE a
-  moment later — which silently undid "Silent ringer". `RoutineEngine` therefore skips the
-  `MUTE_SYSTEM` write whenever a ring-mode action is armed (the ring mode already mutes those
-  streams) and re-asserts the ring mode last with a short settle check. The routine row says
+  **Quirk found and fixed:** on this build `STREAM_SYSTEM` and `STREAM_NOTIFICATION` are
+  ringer-mode-affected streams (`dumpsys audio`: `ringer mode affected streams = 0x1a6`), so writing
+  either zeroes the ring stream and lets AudioService re-derive the ring mode as VIBRATE a moment
+  later — which silently undid "Silent ringer". `RoutineEngine` therefore skips both writes whenever
+  a ring-mode action is armed (the ring mode already mutes those streams), re-asserts the ring mode
+  last, and verifies it against `Settings.Global.MODE_RINGER` (§5.20, §5.36). The routine rows say
   "already handled by the ring mode" so the UI stays honest.
   Needs DND access for the ring-mode/DND actions, granted on the emulator via
   `adb shell cmd notification allow_dnd com.mosquetracker.app.debug`, and WRITE_SETTINGS for the
@@ -889,7 +1035,8 @@ directories the emulator loads from:
    turns red, a visit row opens and the routine applies; drag it off again — green, visit closed,
    routine restored. Standing *on* the rim, expect the circle to flicker while the routine holds,
    and expect the visit to close once you have been outside the circle for a full minute (§5.25,
-   §5.32).
+   §5.32). During that wait the Home pill and the lock-screen notification must count the remaining
+   seconds down together, and both must clear the moment you step back inside (§5.37).
 6. Untrack a mosque in Settings; confirm its fence stops firing and the Home pill ignores it. Test
    Full routine / Notify only, renaming (including blank/long names), and Delete cancel/confirm. Confirm
    deletion removes that mosque's visits only and other mosques continue tracking.
@@ -918,10 +1065,11 @@ directories the emulator loads from:
 7. Prayer times are computed offline (MWL convention) and land within ~10 minutes of published
    timetables — fine for a ±15 min silence buffer, not authoritative. Where twilight never gets
    deep enough (high-latitude summer), Fajr/Isha fall back to the seventh-of-night rule.
-8. `MUTE_SYSTEM` is skipped when a ring-mode action is armed (§5.20) — the ring mode already mutes
-   the streams it governs, and writing them separately lets the platform re-derive the ring mode.
-   Actions Android reserves for the system are not built at all: the editor offers only switches the
-   app is allowed to flip, so nothing armed can silently fail to run.
+8. `MUTE_SYSTEM` **and `MUTE_NOTIFICATION`** are skipped when a ring-mode action is armed (§5.20,
+   §5.36) — the ring mode already mutes the streams it governs, and writing them separately lets
+   the platform re-derive the ring mode (which is what made vibrate beat silent). Actions Android
+   reserves for the system are not built at all: the editor offers only switches the app is allowed
+   to flip, so nothing armed can silently fail to run.
 
 Network sync of attendance is intentionally **out of scope** for the MVP; the schema and repositories
 are local-only and a sync layer can be added later without changing the tables.

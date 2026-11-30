@@ -115,4 +115,49 @@ class PresenceRulesTest {
     fun aPhoneNeverSeenOutsideIsNeverReleased() {
         assertFalse(PresenceRules.departureConfirmed(500.0, 50, 10f, null))
     }
+
+    @Test
+    fun anInsideReadingHasNoCountdown() {
+        assertNull(PresenceRules.exitDwellMillis(50.0, 50, 10f))
+    }
+
+    @Test
+    fun aClearDepartureCountsDownTheShortDwell() {
+        assertEquals(
+            PresenceRules.EXIT_DWELL_MILLIS,
+            PresenceRules.exitDwellMillis(200.0, 50, 10f)!!,
+        )
+    }
+
+    @Test
+    fun aRimDepartureCountsDownTheLongDwell() {
+        assertEquals(
+            PresenceRules.OUTSIDE_CIRCLE_EXIT_MILLIS,
+            PresenceRules.exitDwellMillis(60.0, 50, 10f)!!,
+        )
+    }
+
+    @Test
+    fun aCoarseFixPushesTheShortDwellBoundaryOut() {
+        // 90 m out with a 60 m error is still within the release distance (110 m): long wait.
+        assertEquals(
+            PresenceRules.OUTSIDE_CIRCLE_EXIT_MILLIS,
+            PresenceRules.exitDwellMillis(90.0, 50, 60f)!!,
+        )
+        assertEquals(
+            PresenceRules.EXIT_DWELL_MILLIS,
+            PresenceRules.exitDwellMillis(111.0, 50, 60f)!!,
+        )
+    }
+
+    @Test
+    fun theCountdownIsTheWaitTheEngineApplies() {
+        // The Home countdown and the watch decision must expire on the same reading and the same
+        // millisecond, so the pill can never say 0:00 while the wait has not really run out.
+        listOf(60.0 to 50, 200.0 to 50).forEach { (distance, radius) ->
+            val dwell = PresenceRules.exitDwellMillis(distance, radius, 10f)!!
+            assertFalse(PresenceRules.departureConfirmed(distance, radius, 10f, dwell - 1))
+            assertTrue(PresenceRules.departureConfirmed(distance, radius, 10f, dwell))
+        }
+    }
 }

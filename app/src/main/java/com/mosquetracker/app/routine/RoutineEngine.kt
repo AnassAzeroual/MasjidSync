@@ -98,28 +98,14 @@ class RoutineEngine @Inject constructor(
         val wanted = actions.filterTo(mutableSetOf()) { it.phase == ActionPhase.ON_EXIT }
         var remaining = snapshot
 
-        if (RoutineAction.RESTORE_SOUND in wanted) {
-            restoreSound(snapshot)
-            remaining = remaining.copy(
-                actions = remaining.actions - SOUND_ACTION_NAMES,
-                ringerMode = RoutineSnapshot.UNSET,
-                musicVolume = RoutineSnapshot.UNSET,
-                alarmVolume = RoutineSnapshot.UNSET,
-                notificationVolume = RoutineSnapshot.UNSET,
-                systemVolume = RoutineSnapshot.UNSET,
-                dndFilter = RoutineSnapshot.UNSET,
-            )
+        // A part is only dropped from the snapshot when the platform actually took the value back.
+        // A refused write (for example, leaving silent while DND access is revoked) stays pending,
+        // so the next reconcile — or Restore now — can finish it instead of losing it for good.
+        if (RoutineAction.RESTORE_SOUND in wanted && restoreSound(snapshot)) {
+            remaining = remaining.withoutSound()
         }
-        if (RoutineAction.RESTORE_DEVICE in wanted) {
-            restoreDevice(snapshot)
-            remaining = remaining.copy(
-                actions = remaining.actions - DEVICE_ACTION_NAMES,
-                brightness = RoutineSnapshot.UNSET,
-                brightnessMode = RoutineSnapshot.UNSET,
-                screenTimeout = RoutineSnapshot.UNSET,
-                autoRotate = RoutineSnapshot.UNSET,
-                flashlight = false,
-            )
+        if (RoutineAction.RESTORE_DEVICE in wanted && restoreDevice(snapshot)) {
+            remaining = remaining.withoutDevice()
         }
 
         if (remaining.hasPendingRestore()) {
@@ -133,11 +119,37 @@ class RoutineEngine @Inject constructor(
     /** Force-restores everything still pending, ignoring the exit toggles. The safety valve. */
     suspend fun restoreNow(): Boolean {
         val snapshot = settingsStore.readRoutineSnapshot() ?: return false
-        restoreSound(snapshot)
-        restoreDevice(snapshot)
-        settingsStore.clearRoutineSnapshot()
-        return true
+        val soundRestored = restoreSound(snapshot)
+        val deviceRestored = restoreDevice(snapshot)
+        var remaining = snapshot
+        if (soundRestored) remaining = remaining.withoutSound()
+        if (deviceRestored) remaining = remaining.withoutDevice()
+        if (remaining.hasPendingRestore()) {
+            settingsStore.writeRoutineSnapshot(remaining)
+        } else {
+            settingsStore.clearRoutineSnapshot()
+        }
+        return soundRestored && deviceRestored
     }
+
+    private fun RoutineSnapshot.withoutSound(): RoutineSnapshot = copy(
+        actions = actions - SOUND_ACTION_NAMES,
+        ringerMode = RoutineSnapshot.UNSET,
+        musicVolume = RoutineSnapshot.UNSET,
+        alarmVolume = RoutineSnapshot.UNSET,
+        notificationVolume = RoutineSnapshot.UNSET,
+        systemVolume = RoutineSnapshot.UNSET,
+        dndFilter = RoutineSnapshot.UNSET,
+    )
+
+    private fun RoutineSnapshot.withoutDevice(): RoutineSnapshot = copy(
+        actions = actions - DEVICE_ACTION_NAMES,
+        brightness = RoutineSnapshot.UNSET,
+        brightnessMode = RoutineSnapshot.UNSET,
+        screenTimeout = RoutineSnapshot.UNSET,
+        autoRotate = RoutineSnapshot.UNSET,
+        flashlight = false,
+    )
 
     // ---- On arrival -------------------------------------------------------
 
@@ -145,20 +157,26 @@ class RoutineEngine @Inject constructor(
         var changed = false
 
         val audio = audioManager
-        val ringTarget = audio?.let { ringTarget(wanted, dndAccessGranted, it.ringerMode) }
+        val currentRingMode = audio?.let(::actualRingMode)
+        val ringTarget = currentRingMode?.let { ringTarget(wanted, dndAccessGranted, it) }
 
-        // On this platform STREAM_SYSTEM is one of the streams the ring mode governs, so writing
-        // it re-derives the ring mode from the volume policy a moment later and can quietly undo
-        // a silent ringer. When a ring-mode change is coming it already mutes those streams, so the
-        // separate write is both redundant and harmful — the ring mode stays the last word.
+        // On this platform STREAM_SYSTEM and STREAM_NOTIFICATION are streams the ring mode
+        // governs (the emulator reports 0x1a6; the S25 reports 0x126 — both include those bits).
+        // Writing one of them re-derives the ring mode from the volume policy a moment later and
+        // can quietly undo a silent ringer — this is the bug that made "Vibrate instead" appear to
+        // beat "Silent ringer". When a ring-mode change is coming the mode already mutes those
+        // streams, so those separate writes are both redundant and harmful: the ring mode stays
+        // the last word. Media and alarm are not ring-affected and are still muted normally.
         val ringModeArmed = ringTarget != null
 
         // Volumes first: they are the cheap, order-independent part.
         if (audio != null) {
             mute(audio, wanted, RoutineAction.MUTE_MEDIA, AudioManager.STREAM_MUSIC) { changed = true }
             mute(audio, wanted, RoutineAction.MUTE_ALARM, AudioManager.STREAM_ALARM) { changed = true }
-            mute(audio, wanted, RoutineAction.MUTE_NOTIFICATION, AudioManager.STREAM_NOTIFICATION) { changed = true }
             if (!ringModeArmed) {
+                mute(audio, wanted, RoutineAction.MUTE_NOTIFICATION, AudioManager.STREAM_NOTIFICATION) {
+                    changed = true
+                }
                 mute(audio, wanted, RoutineAction.MUTE_SYSTEM, AudioManager.STREAM_SYSTEM) { changed = true }
             }
         }
@@ -228,28 +246,48 @@ class RoutineEngine @Inject constructor(
         // several builds — makes AudioService re-derive the ring mode from its volume policy a
         // moment later, which would quietly undo a silent ringer. Setting it here, then checking
         // again after the platform has settled, keeps the user's choice the one that sticks.
-        if (audio != null && ringTarget != null && setRingModeAndSettle(audio, ringTarget)) {
-            changed = true
+        if (audio != null && ringTarget != null) {
+            val applied = setRingModeAndSettle(audio, ringTarget) ||
+                // Silent can be refused outright (DND access revoked or an OEM policy): vibrate
+                // is then the closest the platform allows, and it never rings.
+                ringFallback(ringTarget)?.let { fallback -> setRingModeAndSettle(audio, fallback) } == true
+            if (applied) changed = true
         }
 
         return changed
     }
 
     /**
-     * Writes [target] to the ring mode until it survives the platform's own bookkeeping.
-     * Every attempt but the last is followed by a settle gap and a re-read, so an override that
-     * lands just after the write is caught and corrected.
+     * Writes [target] to the ring mode and makes sure it survives the platform's own bookkeeping.
+     *
+     * Every attempt waits out the platform's asynchronous re-derivation before reading the mode,
+     * and a mode that already reads back correctly is confirmed once more after an extra gap. That
+     * second check catches a late override (a volume write aliasing onto the ringer stream, an
+     * OEM's delayed policy update) that the old immediate re-read could not see. The return value
+     * is the mode that actually stuck, not merely "the write call did not throw".
      */
     private suspend fun setRingModeAndSettle(audio: AudioManager, target: Int): Boolean {
-        var accepted = false
-        for (attempt in 0 until RING_MODE_ATTEMPTS) {
-            if (runCatching { audio.ringerMode = target }.isSuccess) accepted = true
-            if (audio.ringerMode != target) continue
+        repeat(RING_MODE_ATTEMPTS) {
+            runCatching { audio.ringerMode = target }
             delay(RING_MODE_SETTLE_MILLIS)
-            if (audio.ringerMode == target) return true
+            if (actualRingMode(audio) != target) return@repeat
+            delay(RING_MODE_CONFIRM_MILLIS)
+            if (actualRingMode(audio) == target) return true
         }
-        return accepted
+        return actualRingMode(audio) == target
     }
+
+    /**
+     * The ringer mode the platform actually persisted.
+     *
+     * `AudioManager.getRingerMode()` can report the *effective* mode — with DND on it may read
+     * SILENT while the stored mode is VIBRATE, and an OEM may lag a write — while the global
+     * setting is what the system, the status bar and the next reconcile follow. The AudioManager
+     * value is the fallback if the setting cannot be read.
+     */
+    private fun actualRingMode(audio: AudioManager): Int =
+        runCatching { Settings.Global.getInt(contentResolver, Settings.Global.MODE_RINGER) }
+            .getOrDefault(audio.ringerMode)
 
     private fun mute(
         audio: AudioManager,
@@ -264,80 +302,125 @@ class RoutineEngine @Inject constructor(
 
     // ---- Restore ----------------------------------------------------------
 
-    private suspend fun restoreSound(snapshot: RoutineSnapshot) {
-        // Mirror of apply: volumes first, ring mode last, for the same STREAM_SYSTEM alias reason.
-        audioManager?.let { audio ->
-            restoreVolume(audio, AudioManager.STREAM_MUSIC, snapshot.musicVolume)
-            restoreVolume(audio, AudioManager.STREAM_ALARM, snapshot.alarmVolume)
-            restoreVolume(audio, AudioManager.STREAM_NOTIFICATION, snapshot.notificationVolume)
-            restoreVolume(audio, AudioManager.STREAM_SYSTEM, snapshot.systemVolume)
-            if (snapshot.ringerMode != RoutineSnapshot.UNSET) {
-                setRingModeAndSettle(audio, snapshot.ringerMode)
+    /**
+     * Puts the sound half back and reports whether every captured value landed. A false result
+     * keeps that half in the snapshot, so a later pass can retry once access is available again.
+     */
+    private suspend fun restoreSound(snapshot: RoutineSnapshot): Boolean {
+        var restored = true
+        val audio = audioManager
+        if (audio == null) {
+            restored = snapshot.ringerMode == RoutineSnapshot.UNSET &&
+                listOf(
+                    snapshot.musicVolume,
+                    snapshot.alarmVolume,
+                    snapshot.notificationVolume,
+                    snapshot.systemVolume,
+                ).all { it == RoutineSnapshot.UNSET }
+        } else {
+            // Volumes first: they are the cheap, order-independent part.
+            if (!restoreVolume(audio, AudioManager.STREAM_MUSIC, snapshot.musicVolume)) restored = false
+            if (!restoreVolume(audio, AudioManager.STREAM_ALARM, snapshot.alarmVolume)) restored = false
+            if (!restoreVolume(audio, AudioManager.STREAM_NOTIFICATION, snapshot.notificationVolume)) {
+                restored = false
             }
+            if (!restoreVolume(audio, AudioManager.STREAM_SYSTEM, snapshot.systemVolume)) restored = false
         }
-        if (snapshot.dndFilter != RoutineSnapshot.UNSET) restoreDndFilter(snapshot.dndFilter)
+
+        // The DND filter goes back before the ring mode. Turning DND off (or switching between
+        // its levels) can move the ringer mode itself, which would silently undo the captured
+        // mode if it were written first; the ring mode has to be the last word here too.
+        if (snapshot.dndFilter != RoutineSnapshot.UNSET && !restoreDndFilter(snapshot.dndFilter)) {
+            restored = false
+        }
+
+        if (audio != null && snapshot.ringerMode != RoutineSnapshot.UNSET) {
+            val ringRestored = setRingModeAndSettle(audio, snapshot.ringerMode) ||
+                // If the original mode can no longer be set (DND access was revoked, an OEM
+                // refuses silent), vibrate beats leaving a phone that rings in the user's hand.
+                ringFallback(snapshot.ringerMode)?.let { fallback ->
+                    setRingModeAndSettle(audio, fallback)
+                } == true
+            if (!ringRestored) restored = false
+        }
+        return restored
     }
 
     /**
-     * Maps the stored interruption filter back onto a known constant. Restoring is a no-op for
-     * anything else, which keeps a hand-edited DataStore file from reaching the system API.
+     * Maps the stored interruption filter back onto a known constant. An unknown value is treated
+     * as already restored — it can only come from a hand-edited DataStore file — which keeps it
+     * from reaching the system API.
      */
-    private fun restoreDndFilter(stored: Int) {
+    private fun restoreDndFilter(stored: Int): Boolean {
         val filter = when (stored) {
             NotificationManager.INTERRUPTION_FILTER_ALL -> NotificationManager.INTERRUPTION_FILTER_ALL
             NotificationManager.INTERRUPTION_FILTER_PRIORITY -> NotificationManager.INTERRUPTION_FILTER_PRIORITY
             NotificationManager.INTERRUPTION_FILTER_ALARMS -> NotificationManager.INTERRUPTION_FILTER_ALARMS
             NotificationManager.INTERRUPTION_FILTER_NONE -> NotificationManager.INTERRUPTION_FILTER_NONE
-            else -> return
+            else -> return true
         }
-        runCatching { notificationManager?.setInterruptionFilter(filter) }
+        val manager = notificationManager ?: return false
+        return runCatching { manager.setInterruptionFilter(filter) }.isSuccess
     }
 
-    private fun restoreVolume(audio: AudioManager, stream: Int, volume: Int) {
-        if (volume == RoutineSnapshot.UNSET) return
-        runCatching { audio.setStreamVolume(stream, volume, 0) }
+    private fun restoreVolume(audio: AudioManager, stream: Int, volume: Int): Boolean {
+        if (volume == RoutineSnapshot.UNSET) return true
+        return runCatching { audio.setStreamVolume(stream, volume, 0) }.isSuccess
     }
 
-    private fun restoreDevice(snapshot: RoutineSnapshot) {
-        if (writeSettingsGranted) {
-            putSystemInt(Settings.System.SCREEN_BRIGHTNESS, snapshot.brightness)
-            putSystemInt(Settings.System.SCREEN_BRIGHTNESS_MODE, snapshot.brightnessMode)
-            putSystemInt(Settings.System.SCREEN_OFF_TIMEOUT, snapshot.screenTimeout)
-            putSystemInt(Settings.System.ACCELEROMETER_ROTATION, snapshot.autoRotate)
-        }
-        if (snapshot.flashlight) runCatching { setTorch(false) }
+    private fun restoreDevice(snapshot: RoutineSnapshot): Boolean {
+        var restored = true
+        if (!putSystemInt(Settings.System.SCREEN_BRIGHTNESS, snapshot.brightness)) restored = false
+        if (!putSystemInt(Settings.System.SCREEN_BRIGHTNESS_MODE, snapshot.brightnessMode)) restored = false
+        if (!putSystemInt(Settings.System.SCREEN_OFF_TIMEOUT, snapshot.screenTimeout)) restored = false
+        if (!putSystemInt(Settings.System.ACCELEROMETER_ROTATION, snapshot.autoRotate)) restored = false
+        if (snapshot.flashlight && runCatching { setTorch(false) }.isFailure) restored = false
+        return restored
     }
 
-    private fun putSystemInt(key: String, value: Int) {
-        if (value == RoutineSnapshot.UNSET) return
-        runCatching { Settings.System.putInt(contentResolver, key, value) }
+    private fun putSystemInt(key: String, value: Int): Boolean {
+        if (value == RoutineSnapshot.UNSET) return true
+        // Without the grant the write cannot land; keeping the field pending lets a later grant
+        // (or Restore now after the user grants it) finish the job instead of dropping it.
+        if (!writeSettingsGranted) return false
+        return runCatching { Settings.System.putInt(contentResolver, key, value) }.isSuccess
     }
 
     // ---- Snapshot ---------------------------------------------------------
 
     private fun captureSnapshot(actions: Set<RoutineAction>): RoutineSnapshot {
         val audio = audioManager
-        val ringChange = audio != null && ringTarget(actions, dndAccessGranted, audio.ringerMode) != null
+        val currentRingMode = audio?.let(::actualRingMode)
+        val ringWrite = currentRingMode != null &&
+            ringTarget(actions, dndAccessGranted, currentRingMode) != null
+        // Selecting silent is itself a Do Not Disturb toggle on many builds: granting the app
+        // policy access and calling setRingerMode(SILENT) can switch DND on for the visit. The
+        // filter therefore has to be captured whenever silent (or a DND action) is armed — not
+        // only for DND_ACTIONS — or the phone would be left on DND after the visit ends.
+        val dndInvolved = dndAccessGranted &&
+            (RoutineAction.SILENT_RINGER in actions || RoutineAction.DND_ACTIONS.any { it in actions })
+        val ringerMayChange = ringWrite || dndInvolved
         return RoutineSnapshot(
-            ringerMode = if (ringChange) {
-                audio?.ringerMode ?: RoutineSnapshot.UNSET
+            ringerMode = if (ringerMayChange) {
+                currentRingMode ?: RoutineSnapshot.UNSET
             } else {
                 RoutineSnapshot.UNSET
             },
             musicVolume = captureVolume(actions, RoutineAction.MUTE_MEDIA, AudioManager.STREAM_MUSIC),
             alarmVolume = captureVolume(actions, RoutineAction.MUTE_ALARM, AudioManager.STREAM_ALARM),
-            notificationVolume = captureVolume(
-                actions,
-                RoutineAction.MUTE_NOTIFICATION,
-                AudioManager.STREAM_NOTIFICATION,
-            ),
-            // Skipped for the same reason the apply skips it: the ring-mode change owns this stream.
-            systemVolume = if (ringChange) {
+            // Skipped for the same reason the apply skips them: the ring-mode change owns these
+            // streams, and putting the mode back makes them audible again without a volume write.
+            notificationVolume = if (ringWrite) {
+                RoutineSnapshot.UNSET
+            } else {
+                captureVolume(actions, RoutineAction.MUTE_NOTIFICATION, AudioManager.STREAM_NOTIFICATION)
+            },
+            systemVolume = if (ringWrite) {
                 RoutineSnapshot.UNSET
             } else {
                 captureVolume(actions, RoutineAction.MUTE_SYSTEM, AudioManager.STREAM_SYSTEM)
             },
-            dndFilter = if (RoutineAction.DND_ACTIONS.any { it in actions } && dndAccessGranted) {
+            dndFilter = if (dndInvolved) {
                 notificationManager?.currentInterruptionFilter ?: RoutineSnapshot.UNSET
             } else {
                 RoutineSnapshot.UNSET
@@ -419,6 +502,12 @@ class RoutineEngine @Inject constructor(
         /** Gap allowed for the platform to re-derive the ring mode before it is checked again. */
         private const val RING_MODE_SETTLE_MILLIS = 250L
 
+        /**
+         * Extra gap before a ring mode that already reads back correctly is confirmed. Some builds
+         * let AudioService re-derive the mode once more after the first read looked right.
+         */
+        private const val RING_MODE_CONFIRM_MILLIS = 350L
+
         private val SOUND_ACTION_NAMES: Set<String> =
             RoutineAction.SOUND_PROFILE.mapTo(mutableSetOf()) { it.name }
 
@@ -430,23 +519,36 @@ class RoutineEngine @Inject constructor(
         ).mapTo(mutableSetOf()) { it.name }
 
         /**
-         * The ring mode the routine should set, or null when it should leave the ring mode alone.
+         * The ring mode the routine should try, or null when it should leave the ring mode alone.
          *
-         * Silent beats vibrate when both are armed. Without Do Not Disturb access Android refuses
-         * any change into or out of silent (the platform treats it as a DND toggle), but still
-         * allows normal ↔ vibrate. So "Silent ringer" falls back to vibrate — calls stop ringing
-         * instead of the arrival quietly doing nothing to the ringer — and a phone that is already
-         * silent is left exactly as it is.
+         * Silent beats vibrate whenever both are armed, and it is always attempted — even when
+         * Do Not Disturb access looks missing. That check is only a hint: it can lag behind a grant,
+         * and some OEMs report it differently from what the platform actually accepts, so the
+         * engine writes silent and verifies the result. [ringFallback] is what happens when the
+         * platform refuses it.
+         *
+         * Vibrate only has to respect one asymmetry: normal → vibrate is allowed without DND
+         * access, but leaving silent is a DND toggle and is not, so a phone that is already silent
+         * is left exactly as it is.
          */
         fun ringTarget(wanted: Set<RoutineAction>, dndGranted: Boolean, currentMode: Int): Int? {
             val silent = RoutineAction.SILENT_RINGER in wanted
             val vibrate = RoutineAction.VIBRATE_RINGER in wanted
             if (!silent && !vibrate) return null
-            if (dndGranted) {
-                return if (silent) AudioManager.RINGER_MODE_SILENT else AudioManager.RINGER_MODE_VIBRATE
+            if (silent) return AudioManager.RINGER_MODE_SILENT
+            return if (dndGranted || currentMode != AudioManager.RINGER_MODE_SILENT) {
+                AudioManager.RINGER_MODE_VIBRATE
+            } else {
+                null
             }
-            if (currentMode == AudioManager.RINGER_MODE_SILENT) return null
-            return AudioManager.RINGER_MODE_VIBRATE
         }
+
+        /**
+         * The best mode to use when [target] did not stick. Only silent has a fallback: vibrate
+         * still stops a call from ringing and needs no special access. Every other target is left
+         * as it is.
+         */
+        fun ringFallback(target: Int): Int? =
+            if (target == AudioManager.RINGER_MODE_SILENT) AudioManager.RINGER_MODE_VIBRATE else null
     }
 }

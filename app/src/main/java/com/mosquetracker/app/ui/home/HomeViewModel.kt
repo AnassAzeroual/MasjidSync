@@ -14,9 +14,11 @@ import com.mosquetracker.app.detection.ZoneWatch
 import com.mosquetracker.app.location.LocationProvider
 import com.mosquetracker.app.model.ActionPhase
 import com.mosquetracker.app.model.ActionRequirement
+import com.mosquetracker.app.model.AlertMode
 import com.mosquetracker.app.model.LocationSample
 import com.mosquetracker.app.model.MapLayer
 import com.mosquetracker.app.monitoring.MonitoringController
+import com.mosquetracker.app.routine.RoutineCoordinator
 import com.mosquetracker.app.routine.RoutineEngine
 import com.mosquetracker.app.ui.common.MosquePickRequest
 import com.mosquetracker.app.ui.common.PickRequest
@@ -24,11 +26,14 @@ import com.mosquetracker.app.work.VerificationWorker
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -45,6 +50,7 @@ class HomeViewModel @Inject constructor(
     private val zoneWatch: ZoneWatch,
     private val pickRequest: MosquePickRequest,
     private val routineEngine: RoutineEngine,
+    private val routineCoordinator: RoutineCoordinator,
 ) : ViewModel() {
 
     val mosques: StateFlow<List<MosqueEntity>> = mosqueRepository.mosques
@@ -77,6 +83,36 @@ class HomeViewModel @Inject constructor(
     /** Mosques with a visit open — what the routine is acting on, as opposed to the raw circle. */
     val openVisitIds: StateFlow<Set<Long>> = attendanceRepository.openVisitIds
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+
+    /**
+     * Milliseconds left before the software watch confirms the current departure, or null when no
+     * visit is waiting on it. The value is the same dwell the watch will wait out
+     * (`PresenceRules.exitDwellMillis`), counted down against the wall clock; when several
+     * departures are being timed the soonest one wins. The ticker only runs while Home subscribes.
+     */
+    val exitCountdownMillis: StateFlow<Long?> = combine(
+        zoneWatch.pendingExits,
+        secondTicker(),
+    ) { pending, now ->
+        pending.values.minByOrNull { it.deadlineMillis }
+            ?.let { (it.deadlineMillis - now).coerceAtLeast(0L) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /**
+     * True while a full-routine visit is open but the routine gate is paused. The pill says
+     * "Inside Zone" although nothing will be silenced — the most confusing state the app can be
+     * in, and one that used to be explained only inside Settings. Notify-only visits never raise
+     * it: they are meant to leave the phone alone.
+     */
+    val routinePaused: StateFlow<Boolean> = combine(
+        settingsStore.autoSilent,
+        openVisitIds,
+        mosques,
+    ) { autoSilent, visits, saved ->
+        !autoSilent && saved.any {
+            it.id in visits && it.trackingEnabled && it.alertMode == AlertMode.FULL_SILENT
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     private val _dndGranted = MutableStateFlow(routineEngine.dndAccessGranted)
 
@@ -138,6 +174,17 @@ class HomeViewModel @Inject constructor(
 
     fun enableMonitoring() {
         viewModelScope.launch { monitoringController.enableMonitoring() }
+    }
+
+    /**
+     * Turns the arrival routine back on from the Home banner. A previous version could leave the
+     * gate off, which made the map say "Inside Zone" while the phone stayed exactly as it was.
+     */
+    fun resumeRoutine() {
+        viewModelScope.launch {
+            settingsStore.setAutoSilent(true)
+            routineCoordinator.reconcile()
+        }
     }
 
     /**
@@ -272,6 +319,14 @@ class HomeViewModel @Inject constructor(
 
     /** Last cached fix, if any. Lets Home seed the camera instantly at startup. */
     suspend fun lastKnownFix(): LocationSample? = locationProvider.lastKnown()
+
+    /** Wall-clock ticks for the exit countdown; collected only while Home is on screen. */
+    private fun secondTicker(): Flow<Long> = flow {
+        while (true) {
+            emit(System.currentTimeMillis())
+            delay(1_000L)
+        }
+    }
 
     private companion object {
         const val NEARBY_SEARCH_RADIUS_METERS = 500.0

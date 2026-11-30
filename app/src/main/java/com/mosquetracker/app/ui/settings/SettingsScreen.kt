@@ -348,7 +348,8 @@ private fun RoutineSheet(
                     checked = action in selected,
                     armed = armed,
                     access = access,
-                    coveredByRingMode = action == RoutineAction.MUTE_SYSTEM && RoutineAction.RINGER_ACTIONS.any { it in selected },
+                    coveredByRingMode = action in RoutineAction.RINGER_COVERED_ACTIONS &&
+                        RoutineAction.RINGER_ACTIONS.any { it in selected },
                     onToggle = { onToggle(action, it) },
                 )
             }

@@ -85,6 +85,38 @@ class Notifier @Inject constructor(
         notify(mosqueId, title = "Left $mosqueName", text = "Visit closed in your log.")
     }
 
+    /**
+     * Posts (or refreshes) the live "leaving" countdown for one mosque. The chronometer counts
+     * down to [deadlineMillis] on its own, so the notification ticks every second even with the app
+     * in the background. The timeout is a safety net: a notification left behind by a killed
+     * process disappears shortly after its deadline instead of staying forever.
+     */
+    @SuppressLint("MissingPermission")
+    fun notifyExitPending(mosqueId: Long, mosqueName: String, deadlineMillis: Long) {
+        if (!canPostNotifications()) return
+        val remaining = (deadlineMillis - System.currentTimeMillis()).coerceAtLeast(0L)
+        val notification = NotificationCompat.Builder(context, DETECTION_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_mosque)
+            .setContentTitle("Leaving $mosqueName")
+            .setContentText("Confirming exit — the visit closes when the countdown ends.")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setWhen(deadlineMillis)
+            .setUsesChronometer(true)
+            .setChronometerCountDown(true)
+            .setTimeoutAfter(remaining + EXIT_NOTIFICATION_GRACE_MILLIS)
+            .setContentIntent(openAppIntent())
+            .build()
+        runCatching { manager.notify(exitTag(mosqueId), EXIT_ID, notification) }
+    }
+
+    /** Removes a mosque's "leaving" countdown, e.g. when the visit closed or the phone is back in. */
+    fun cancelExitPending(mosqueId: Long) {
+        runCatching { manager.cancel(exitTag(mosqueId), EXIT_ID) }
+    }
+
     // One slot per mosque: the exit notice replaces that visit's entry notice instead of piling up.
     @SuppressLint("MissingPermission")
     private fun notify(mosqueId: Long, title: String, text: String) {
@@ -106,6 +138,8 @@ class Notifier @Inject constructor(
                 context,
                 Manifest.permission.POST_NOTIFICATIONS,
             ) == PackageManager.PERMISSION_GRANTED
+
+    private fun exitTag(mosqueId: Long): String = "$EXIT_TAG$mosqueId"
 
     private fun openAppIntent(): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
@@ -130,5 +164,12 @@ class Notifier @Inject constructor(
         const val FOREGROUND_ID = 1001
         private const val VISIT_TAG = "visit-"
         private const val VISIT_ID = 1
+
+        /** One slot per mosque for the live exit countdown; separate from the visit notices. */
+        private const val EXIT_TAG = "exit-"
+        private const val EXIT_ID = 2
+
+        /** How long the countdown notification may outlive its deadline if the process dies. */
+        private const val EXIT_NOTIFICATION_GRACE_MILLIS = 120_000L
     }
 }
